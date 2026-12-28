@@ -1,6 +1,6 @@
 # Architecture
 
-Lumo runs on a host that can reach the bulbs on the local network. The browser will talk to that host over HTTP and WebSocket. The backend will use local UDP to communicate with WiZ devices.
+Lumo runs on a host that can reach the bulbs on the local network. Clients use HTTP and WebSocket to talk to Lumo. The backend uses local UDP to communicate with WiZ devices.
 
 ## Components
 
@@ -8,10 +8,10 @@ Lumo runs on a host that can reach the bulbs on the local network. The browser w
 | --------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `crates/wiz-protocol` | WiZ discovery and identification, JSON messages over UDP, device commands, and bounded timeouts and retries. |
 | `crates/core`         | Device registry, rooms, scheduling, state reconciliation, and persistent configuration.                      |
-| `crates/server`       | Axum API, WebSocket events, and serving the compiled web application.                                        |
-| `apps/web`            | React and strict TypeScript PWA built with Vite and Tailwind CSS.                                            |
+| `crates/server`       | Axum API, WebSocket events, tracing and access policy.                                                       |
+| `apps/web`            | Reserved for the React and TypeScript PWA.                                                                   |
 
-The server will call the application services in `lumo-core`. The core will use a device interface for both WiZ bulbs and simulated devices. The independent `wiz-protocol` crate will own the UDP transport and WiZ wire format, so a CLI or a protocol integration test can use it directly.
+The server calls the application services in `lumo-core`. The core uses a transport interface for WiZ bulbs and simulated devices. The independent `wiz-protocol` crate owns the UDP transport and WiZ wire format, so a CLI or a protocol integration test can use it directly.
 
 ## WiZ UDP client
 
@@ -23,17 +23,17 @@ The UDP message shapes were cross-checked against the [WiZ local-control referen
 
 ## Device identity and state
 
-A device's MAC address will be its persistent identifier. Its current IP address will be tracked separately and refreshed during discovery. SQLite with SQLx will store device names, room assignments and application settings.
+A MAC address is the persistent device identifier within a transport mode. SQLite stores device endpoints, names, room assignments and settings. Rediscovery updates a device's endpoint without replacing its name or room. Simulated and real records use separate namespaces. Availability and confirmed lamp state are held in memory and start as unknown when the server restarts.
 
-The backend will sequence commands per device and issue commands to different devices concurrently. Rapid brightness and color changes can be coalesced before transmission. Network timeouts and retries will be bounded. Discovery and polling will refresh contact details and availability over time.
+The backend sequences commands for a single bulb and runs work for different bulbs concurrently. Room state updates take a snapshot of room membership and return per-device outcomes. A write verifies the reported MAC at the current endpoint before sending, then reads the state back after acknowledgement. Discovery and polling run periodically. Polling skips busy bulbs and polls unavailable bulbs less frequently.
 
-The API will distinguish requested values, confirmed state, unknown state and unavailability. The web client will show pending updates and reconcile them with confirmed state. After reconnecting to the event stream, it will refresh its device snapshot.
+The API keeps the last confirmed state separate from availability. An unavailable bulb may still have a last known state. WebSocket clients receive a fresh snapshot on connection and when registry data changes or events fall behind. Between snapshots, individual device updates carry the current registry view for that MAC.
 
 ## Local deployment
 
 The production server will serve the built web app and API from the same origin. During development, Vite will proxy API and WebSocket traffic. The PWA will cache the application shell and static assets. Live state and commands will always require a backend connection.
 
-The server will bind to loopback by default. LAN access will require explicit configuration, authentication and origin checks. The local deployment documentation will cover HTTPS for mobile PWA installation.
+The server binds to loopback by default. A direct LAN listener requires explicit configuration, bearer authentication and an origin allowlist. It validates Host and Origin before dispatching requests or upgrading to WebSocket. A reverse proxy can terminate HTTPS and WSS for LAN clients.
 
 ## Implementation order
 
