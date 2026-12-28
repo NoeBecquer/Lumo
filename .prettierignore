@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+target/
+.local-dev/
+pnpm-lock.yaml

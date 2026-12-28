@@ -1,0 +1,12 @@
+/target/
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+/.local-dev/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
