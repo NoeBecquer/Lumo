@@ -13,6 +13,14 @@ Lumo runs on a host that can reach the bulbs on the local network. The browser w
 
 The server will call the application services in `lumo-core`. The core will use a device interface for both WiZ bulbs and simulated devices. The independent `wiz-protocol` crate will own the UDP transport and WiZ wire format, so a CLI or a protocol integration test can use it directly.
 
+## WiZ UDP client
+
+Discovery sends a registration probe with registration disabled, listens for replies during a fixed window, and keeps the latest address per MAC. Direct exchanges use a separate socket per operation. The client matches replies by endpoint and method, and retries up to the configured attempt count with a pause between attempts. Higher layers can use the client concurrently across devices and will sequence writes for each device.
+
+`getPilot` reads state, `setPilot` applies a partial update, and the system and model configuration replies supply identity and capability hints. A positive `setPilot` acknowledgement means the bulb accepted the request. The CLI reads state afterward to report the bulb's actual values. Capability hints can be unknown, and scene IDs are model-specific.
+
+The UDP message shapes were cross-checked against the [WiZ local-control reference](https://gitlab.com/wizlighting/wiz-local-control/-/blob/master/README.md) and [pywizlight](https://github.com/sbidy/pywizlight). The loopback simulator and automated tests exercise the local UDP exchange with no hardware.
+
 ## Device identity and state
 
 A device's MAC address will be its persistent identifier. Its current IP address will be tracked separately and refreshed during discovery. SQLite with SQLx will store device names, room assignments and application settings.
