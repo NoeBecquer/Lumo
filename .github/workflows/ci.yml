@@ -29,3 +29,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
+      - run: pnpm --filter @lumo/web typecheck
+      - run: pnpm --filter @lumo/web test
+      - run: pnpm --filter @lumo/web build

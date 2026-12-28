@@ -7,14 +7,18 @@ mod fixture;
 
 use std::{sync::Arc, time::Duration};
 
-use axum::http::StatusCode;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, header},
+};
 use fixture::{Fixture, Lab, MAC_A, MAC_B, call, call_with, next, wait_until};
 use futures_util::StreamExt;
 use lumo_core::{Settings, SimulatedTransport, Store};
-use lumo_server::{Access, router};
+use lumo_server::{Access, router, serve_frontend};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn device_and_room_routes_validate_inputs_and_return_confirmed_state() {
@@ -501,4 +505,155 @@ async fn websocket_receives_initial_snapshot_and_confirmed_state_events() {
     assert_eq!(event["device"]["id"], MAC_A);
     assert_eq!(event["device"]["confirmed_state"]["power"], true);
     server.abort();
+}
+
+#[tokio::test]
+async fn browser_session_requires_an_allowed_https_origin_and_protects_mutations() {
+    const TOKEN: &str = "test-token-for-browser-session-only-12";
+    let app = Fixture::simulated().await;
+    let address = "127.0.0.1:8080".parse().unwrap();
+    let origin = "https://lumo.example.test";
+    let access = Access::new(
+        address,
+        false,
+        vec![origin.into(), "https://other.example.test".into()],
+        Some(TOKEN.into()),
+    )
+    .unwrap();
+    let (_stop, shutdown) = watch::channel(false);
+    let app = router(app.controller.clone(), access, shutdown);
+    let login = |origin: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/session")
+            .header(header::HOST, "lumo.example.test")
+            .header(header::ORIGIN, origin)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    for rejected in ["http://lumo.example.test", "https://other.example.test"] {
+        let response = app.clone().oneshot(login(rejected)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    let response = app.clone().oneshot(login(origin)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let session = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(session.starts_with("__Host-lumo-session="));
+    for attr in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+        assert!(session.contains(attr));
+    }
+    let cookie = session.split(';').next().unwrap();
+    let headers = |origin: Option<&str>| {
+        let mut headers = vec![
+            ("host".into(), "lumo.example.test".into()),
+            ("cookie".into(), cookie.into()),
+        ];
+        headers.extend(origin.map(|value| ("origin".into(), value.into())));
+        headers
+    };
+    let (status, _) = call_with(&app, "GET", "/api/devices", None, headers(None)).await;
+    assert_eq!(status, StatusCode::OK);
+    for invalid in [None, Some("https://other.example.test")] {
+        let (status, _) = call_with(
+            &app,
+            "POST",
+            "/api/rooms",
+            Some(json!({"name":"Study"})),
+            headers(invalid),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/rooms",
+        Some(json!({"name":"Study"})),
+        headers(Some(origin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let logout = Request::builder()
+        .method("DELETE")
+        .uri("/api/session")
+        .header(header::HOST, "lumo.example.test")
+        .header(header::ORIGIN, origin)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(logout).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+}
+
+#[tokio::test]
+async fn frontend_assets_are_host_checked_and_do_not_shadow_protected_api_routes() {
+    let fixture = Fixture::simulated().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><title>Lumo</title>",
+    )
+    .unwrap();
+    let access = Access::new(
+        "127.0.0.1:8080".parse().unwrap(),
+        false,
+        vec![],
+        Some("test-token-for-static-assets-only-000".into()),
+    )
+    .unwrap();
+    let (_stop, shutdown) = watch::channel(false);
+    let app = serve_frontend(
+        router(fixture.controller.clone(), access.clone(), shutdown),
+        access,
+        dir.path().into(),
+    );
+
+    let request = |path, host| {
+        Request::builder()
+            .uri(path)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(request("/", "127.0.0.1:8080"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let response = app
+        .clone()
+        .oneshot(request("/", "unknown.example.test"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(request("/api/devices", "127.0.0.1:8080"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = app
+        .oneshot(request("/api/missing", "127.0.0.1:8080"))
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
 }

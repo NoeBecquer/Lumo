@@ -10,7 +10,7 @@ use std::{
 
 use clap::Parser;
 use lumo_core::{Controller, Settings, SimulatedTransport, Store, Transport, WizTransport};
-use lumo_server::{Access, router};
+use lumo_server::{Access, router, serve_frontend};
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -24,6 +24,9 @@ struct Args {
     /// SQLite database file.
     #[arg(long, default_value = "lumo.sqlite")]
     db: PathBuf,
+    /// Directory containing the production web build.
+    #[arg(long, default_value = "apps/web/dist")]
+    web_dir: PathBuf,
     /// Use two simulated bulbs without making WiZ network requests.
     #[arg(long)]
     simulate: bool,
@@ -120,7 +123,11 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let (stop, shutdown) = watch::channel(false);
     info!(%address, mode = ?controller.mode(), "Lumo API listening");
     let background = controller.start_background();
-    let app = router(controller, access, shutdown);
+    let app = serve_frontend(
+        router(controller, access.clone(), shutdown),
+        access,
+        args.web_dir,
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             if let Err(error) = tokio::signal::ctrl_c().await {

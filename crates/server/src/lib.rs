@@ -3,13 +3,15 @@
 mod access;
 mod events;
 
+use std::path::PathBuf;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
     http::{StatusCode, header, request::Parts},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, get_service, patch, post},
 };
 use lumo_core::{
     Controller, Device, DeviceMode, DevicePatch, Error, MacAddress, Room, RoomCommandResult,
@@ -17,7 +19,10 @@ use lumo_core::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
-use tower_http::trace::{DefaultOnResponse, TraceLayer};
+use tower_http::{
+    services::ServeDir,
+    trace::{DefaultOnResponse, TraceLayer},
+};
 use tracing::{Level, error, info_span};
 
 pub use access::Access;
@@ -26,31 +31,49 @@ pub use access::Access;
 struct App {
     controller: Controller,
     shutdown: watch::Receiver<bool>,
+    access: Access,
 }
 
 pub fn router(controller: Controller, access: Access, shutdown: watch::Receiver<bool>) -> Router {
-    Router::new()
-        .route("/api/health", get(health))
-        .route("/api/devices", get(devices))
-        .route("/api/devices/discover", post(discover))
-        .route("/api/devices/{id}", get(device).patch(patch_device))
-        .route("/api/devices/{id}/state", patch(set_device))
-        .route("/api/rooms", get(rooms).post(create_room))
-        .route("/api/rooms/{id}", patch(rename_room).delete(delete_room))
-        .route("/api/rooms/{id}/state", patch(set_room))
-        .route("/api/events", get(events::upgrade))
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/devices", get(devices))
+        .route("/devices/discover", post(discover))
+        .route("/devices/{id}", get(device).patch(patch_device))
+        .route("/devices/{id}/state", patch(set_device))
+        .route("/rooms", get(rooms).post(create_room))
+        .route("/rooms/{id}", patch(rename_room).delete(delete_room))
+        .route("/rooms/{id}/state", patch(set_room))
+        .route("/events", get(events::upgrade))
+        .route("/session", post(login).delete(logout))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found") })
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "method not allowed")
         })
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .layer(middleware::from_fn_with_state(access, access::guard))
+        .layer(middleware::from_fn_with_state(access.clone(), access::guard))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|request: &Request| info_span!("http_request", method = %request.method(), path = request.uri().path()))
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
-        .with_state(App { controller, shutdown })
+        .with_state(App { controller, shutdown, access });
+    Router::new().nest("/api", api)
+}
+
+pub fn serve_frontend(app: Router, access: Access, directory: PathBuf) -> Router {
+    app.fallback_service(
+        get_service(ServeDir::new(directory))
+            .layer(middleware::from_fn_with_state(access, access::assets_guard)),
+    )
+}
+
+async fn login(State(app): State<App>) -> Result<Response, ApiError> {
+    app.access.start_session()
+}
+
+async fn logout() -> Result<Response, ApiError> {
+    access::end_session()
 }
 
 struct ApiError {

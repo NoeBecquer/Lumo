@@ -2,7 +2,7 @@
 
 Lumo is a local-first controller for WiZ smart lights. The goal is to control bulbs over the local network without an account or Internet access after their initial setup.
 
-The Rust workspace includes the WiZ UDP client, a SQLite-backed device and room registry, and an Axum server with REST and WebSocket endpoints. See the [architecture](docs/architecture.md) for component boundaries and device data flow.
+Lumo serves an installable React dashboard for individual light control. The Rust backend discovers bulbs over UDP, stores their names and room assignments in SQLite, and streams changes over WebSocket. See the [architecture](docs/architecture.md) for component boundaries and device data flow.
 
 ## Development
 
@@ -17,21 +17,28 @@ cargo test --workspace --all-features --locked
 pnpm install --frozen-lockfile
 pnpm format:check
 pnpm lint
+pnpm --filter @lumo/web typecheck
+pnpm --filter @lumo/web test
+pnpm --filter @lumo/web build
 ```
 
-Use `cargo fmt --all` and `pnpm format` to apply formatting. The web workspace currently contains package metadata and shared tooling.
+Use `cargo fmt --all` and `pnpm format` to apply formatting.
 
-## Start the server on Windows
+## Start Lumo on Windows
 
 Run these commands from the repository root in PowerShell. Use Rust stable with the Visual Studio C++ Build Tools and Windows SDK for the default Windows MSVC toolchain. The server builds SQLite from source. [Rustup on Windows](https://rust-lang.github.io/rustup/installation/windows.html)
 
 Set up the bulbs on Wi-Fi in the WiZ app, then enable **Allow local** and **Allow all controls** under **Settings → Security**. Run Lumo on the same local network. [WiZ local integrations](https://faq.wizconnected.com/hc/id/7-wiz-v2/faq/1178-local-integrations/)
 
 ```powershell
+pnpm.cmd install --frozen-lockfile
+pnpm.cmd --filter @lumo/web build
 cargo run --locked -p lumo-server
 ```
 
-The server listens on `127.0.0.1:8080` and opens `lumo.sqlite` in the current directory. Discovery and polling start automatically. If Windows selects a different network interface, provide the Windows host's IPv4 address and the subnet's broadcast address.
+Open [Lumo on this computer](http://127.0.0.1:8080). Axum serves the dashboard and PWA from `apps/web/dist`. Change the directory with `--web-dir` if you deploy the build elsewhere. The server opens `lumo.sqlite` in the current directory and starts discovery and polling automatically.
+
+If Windows selects a different network interface, provide the Windows host's IPv4 address and the subnet's broadcast address.
 
 ```powershell
 cargo run --locked -p lumo-server -- --wiz-bind-ip 192.168.1.10 --discovery-target 192.168.1.255:38899
@@ -40,6 +47,20 @@ cargo run --locked -p lumo-server -- --wiz-bind-ip 192.168.1.10 --discovery-targ
 For a single known bulb, `--discovery-target 192.168.1.42:38899` uses unicast. Use `--discovery-listen-port 0` if another WiZ client has UDP port 38899 open. Run `cargo run --locked -p lumo-server -- --help` for the polling and discovery intervals, UDP timeouts, retry delay and attempt count. Network and polling overrides are saved in the selected database and reused on restart. The HTTP listener, allowed origins and token are configured each time the process starts.
 
 To run two in-memory simulated bulbs without using Wi-Fi, start the server with `cargo run --locked -p lumo-server -- --simulate --db lumo-sim.sqlite`. Responses identify the mode as `simulated`. The real and simulated registries and rooms are separate even if they use the same database file.
+
+### Work on the dashboard
+
+Start the backend and Vite in separate PowerShell terminals. Browse to `http://127.0.0.1:5173`. Vite proxies REST and WebSocket requests to Axum and preserves the browser origin for validation.
+
+```powershell
+# Terminal 1
+cargo run --locked -p lumo-server -- --simulate --origin http://127.0.0.1:5173
+
+# Terminal 2
+pnpm.cmd --filter @lumo/web dev
+```
+
+Set `$env:LUMO_DEV_API` in the Vite terminal if you run Axum on a different port. Use the production build on Axum to test service-worker caching and installation.
 
 ### Validate the API
 
@@ -83,11 +104,40 @@ try {
 
 Repeat the receive while the socket is open to see a change made from another terminal. WebSocket clients should assemble fragments until `EndOfMessage` for larger snapshots.
 
-### Optional LAN access
+## Install Lumo on your phone
 
-A non-loopback listener requires `--allow-lan`, one or more exact `--origin` values, and a strong `LUMO_API_TOKEN` set in the process environment. Every REST call and WebSocket handshake then requires `Authorization: Bearer <token>`. The server validates `Host`, any supplied `Origin`, and requires an allowed `Origin` for LAN WebSocket handshakes. Use native clients that can send these headers. The API is intended for same-origin use.
+Use the production build and serve it over trusted HTTPS. This example keeps Axum on loopback and uses [Caddy](https://caddyserver.com/docs/install) to terminate HTTPS and WSS on the same local origin. Replace `192.168.1.10` in both configurations with the Windows host's LAN IPv4 address. Connect the phone to the same network.
 
-The built-in listener serves plain HTTP. For encrypted LAN access, publish a same-origin HTTPS/WSS reverse proxy in front of a loopback Lumo listener, preserve the public `Host` header, pass that HTTPS origin in `--origin`, and provide the same bearer token. Keep the token out of URLs and keep WiZ UDP traffic on your local network. [OWASP WebSocket security guidance](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+In the Axum terminal, set a strong access token and keep it available for entering in the app. Use the same token when restarting the server if you want browser sessions to stay valid.
+
+```powershell
+$tokenBytes = [byte[]]::new(32)
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($tokenBytes) } finally { $rng.Dispose() }
+$env:LUMO_API_TOKEN = [Convert]::ToBase64String($tokenBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+cargo run --locked -p lumo-server -- --origin https://192.168.1.10:8443
+```
+
+Save this as your local `Caddyfile` and run `caddy run --config .\Caddyfile --adapter caddyfile` in a second terminal. The reverse proxy preserves the original Host and supports WebSocket upgrades. If Windows Firewall prompts for access, allow TCP 8443 on your private network. Keep the listener off public networks and leave router port forwarding disabled. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+```caddyfile
+{
+    auto_https disable_redirects
+}
+
+https://192.168.1.10:8443 {
+    tls internal
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+1. Copy your Caddy **root certificate** from `$env:APPDATA\Caddy\pki\authorities\local\root.crt` to the phone and install it as a trusted CA. Use the public certificate file and keep its private key on the server. On iOS, enable full trust in **Settings → General → About → Certificate Trust Settings** after installing the profile. On Android, use the device's **Install a CA certificate** setting. [Caddy certificate storage](https://caddyserver.com/docs/conventions) · [Apple certificate trust](https://support.apple.com/en-us/102390)
+2. Visit `https://192.168.1.10:8443` and confirm the browser trusts the connection. Enter the value of `$env:LUMO_API_TOKEN` in Lumo's sign-in form. The browser uses a secure, HTTP-only session cookie for REST and WebSocket connections.
+3. On Android Chrome, choose **Install** from the browser menu. On iPhone Safari, use **Share → Add to Home Screen**, then enable **Open as Web App** when offered. Launch Lumo from the home screen and sign in there if your browser uses a separate session for installed apps. [Android installation](https://support.google.com/chrome/answer/9658361?co=GENIE.Platform%3DAndroid) · [iPhone installation](https://support.apple.com/guide/iphone/iph42ab2f3a7/ios)
+
+Lumo caches the application shell and static assets. Live device data and commands require the server, so the installed app can open offline and will pause its controls.
+
+Native API clients can keep using `Authorization: Bearer <token>`. Access over a direct non-loopback Axum listener requires `--allow-lan`, a token, and an exact `--origin`. The built-in listener serves plain HTTP, so use the HTTPS reverse proxy for browser sign-in and installation. Lumo validates Host on every request and requires the configured HTTPS origin for browser-session mutations and WebSockets.
 
 ## Try the WiZ CLI
 
@@ -123,4 +173,4 @@ cargo run --locked -p wiz-protocol --example wiz -- set 127.0.0.1:38999 --power 
 cargo test --locked -p wiz-protocol
 ```
 
-The protocol and CLI have been tested with physical WiZ lights on Windows. The HTTP API is covered by automated simulated-device tests, including disconnects and changing device addresses. The web interface is planned for phase 4.
+The WiZ protocol and Rust backend have been tested with physical lights on Windows. The automated tests also cover simulated devices, disconnects, and changing device addresses.

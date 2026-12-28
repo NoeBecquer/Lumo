@@ -8,8 +8,8 @@ Lumo runs on a host that can reach the bulbs on the local network. Clients use H
 | --------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `crates/wiz-protocol` | WiZ discovery and identification, JSON messages over UDP, device commands, and bounded timeouts and retries. |
 | `crates/core`         | Device registry, rooms, scheduling, state reconciliation, and persistent configuration.                      |
-| `crates/server`       | Axum API, WebSocket events, tracing and access policy.                                                       |
-| `apps/web`            | Reserved for the React and TypeScript PWA.                                                                   |
+| `crates/server`       | Axum API, WebSocket events, static web assets, tracing and access policy.                                    |
+| `apps/web`            | React and TypeScript light dashboard and installable PWA.                                                    |
 
 The server calls the application services in `lumo-core`. The core uses a transport interface for WiZ bulbs and simulated devices. The independent `wiz-protocol` crate owns the UDP transport and WiZ wire format, so a CLI or a protocol integration test can use it directly.
 
@@ -31,9 +31,11 @@ The API keeps the last confirmed state separate from availability. An unavailabl
 
 ## Local deployment
 
-The production server will serve the built web app and API from the same origin. During development, Vite will proxy API and WebSocket traffic. The PWA will cache the application shell and static assets. Live state and commands will always require a backend connection.
+Axum serves the built app and API from the same origin. During development, Vite proxies REST and WebSocket traffic without rewriting the browser origin. The service worker precaches the application shell and static assets. Live state and commands require a backend connection.
 
-The server binds to loopback by default. A direct LAN listener requires explicit configuration, bearer authentication and an origin allowlist. It validates Host and Origin before dispatching requests or upgrading to WebSocket. A reverse proxy can terminate HTTPS and WSS for LAN clients.
+The dashboard overlays pending edits on the latest confirmed state. It keeps at most one request in flight and one coalesced update per light. A rejected request removes its optimistic edit, and a lost connection discards unsent edits. The dashboard reconnects to the WebSocket with bounded backoff and refreshes the registry through REST when the stream is unavailable.
+
+The server binds to loopback by default. A direct LAN listener requires explicit configuration, bearer authentication and an origin allowlist. A reverse proxy can terminate HTTPS and WSS. A browser exchanges the configured token for a Secure, HttpOnly cookie only from an allowed HTTPS origin that matches Host. Cookie-authenticated writes and WebSocket upgrades require that same origin.
 
 ## Implementation order
 

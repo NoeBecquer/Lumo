@@ -5,13 +5,16 @@ use std::{
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header, uri::Authority},
+    http::{HeaderMap, Method, StatusCode, header, uri::Authority},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use subtle::ConstantTimeEq;
 
 use crate::ApiError;
+
+const SESSION_COOKIE: &str = "__Host-lumo-session";
+const COOKIE_OPTIONS: &str = "; Path=/; Secure; HttpOnly; SameSite=Strict";
 
 /// Policy for the HTTP listener and any trusted same-origin reverse proxy.
 #[derive(Clone)]
@@ -72,7 +75,7 @@ impl Access {
         })
     }
 
-    fn check(&self, headers: &HeaderMap, websocket: bool) -> Result<(), ApiError> {
+    fn check_host(&self, headers: &HeaderMap) -> Result<(Authority, bool), ApiError> {
         let policy = &self.inner;
         let host = single_header(headers, header::HOST)
             .and_then(parse_authority)
@@ -101,41 +104,125 @@ impl Access {
                 "request Host is not allowed",
             ));
         }
+        Ok((host, local_host))
+    }
+
+    fn check(&self, headers: &HeaderMap, method: &Method, path: &str) -> Result<bool, ApiError> {
+        let policy = &self.inner;
+        let (host, local_host) = self.check_host(headers)?;
+        let websocket = path == "/events";
+        let session_login = path == "/session" && *method == Method::POST;
+        let mut browser_session = false;
 
         if let Some(token) = &policy.token {
-            let authorized = single_header(headers, header::AUTHORIZATION)
-                .and_then(|value| value.split_once(' '))
-                .is_some_and(|(scheme, supplied)| {
-                    scheme.eq_ignore_ascii_case("Bearer")
-                        && bool::from(token.as_bytes().ct_eq(supplied.as_bytes()))
-                });
-            if !authorized {
-                return Err(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized",
-                    "a valid bearer token is required",
-                ));
+            if headers.contains_key(header::AUTHORIZATION) || session_login {
+                if !valid_bearer(headers, token) {
+                    return Err(unauthorized());
+                }
+            } else if valid_session_cookie(headers, token) {
+                browser_session = true;
+            } else {
+                return Err(unauthorized());
             }
         }
 
-        let origin_error = || {
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                "origin_forbidden",
-                "request Origin is not allowed",
-            )
-        };
         if headers.contains_key(header::ORIGIN) {
-            let origin = single_header(headers, header::ORIGIN).ok_or_else(origin_error)?;
+            let origin = single_header(headers, header::ORIGIN).ok_or_else(origin_forbidden)?;
             let local_origin = !policy.lan && local_host && origin == format!("http://{host}");
             if !local_origin && !policy.origins.iter().any(|allowed| origin == allowed) {
-                return Err(origin_error());
+                return Err(origin_forbidden());
             }
         } else if websocket && (policy.lan || policy.token.is_some()) {
-            return Err(origin_error());
+            return Err(origin_forbidden());
         }
-        Ok(())
+
+        let mutation = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+        if (session_login || (browser_session && (mutation || websocket)))
+            && !self.secure_session_origin(headers, &host)
+        {
+            return Err(origin_forbidden());
+        }
+        Ok(browser_session)
     }
+
+    fn secure_session_origin(&self, headers: &HeaderMap, host: &Authority) -> bool {
+        single_header(headers, header::ORIGIN).is_some_and(|origin| {
+            origin.starts_with("https://")
+                && self.inner.origins.iter().any(|allowed| origin == allowed)
+                && origin_authority(origin)
+                    .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(host.as_str()))
+        })
+    }
+
+    pub(crate) fn start_session(&self) -> Result<Response, ApiError> {
+        match &self.inner.token {
+            Some(token) => session_response(&format!("{SESSION_COOKIE}={token}{COOKIE_OPTIONS}")),
+            None => Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "session_unavailable",
+                "browser sessions require a configured API token",
+            )),
+        }
+    }
+}
+
+fn valid_bearer(headers: &HeaderMap, token: &str) -> bool {
+    single_header(headers, header::AUTHORIZATION)
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, supplied)| {
+            scheme.eq_ignore_ascii_case("Bearer") && token_matches(token, supplied)
+        })
+}
+
+fn valid_session_cookie(headers: &HeaderMap, token: &str) -> bool {
+    let mut supplied = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .filter_map(|(name, value)| (name == SESSION_COOKIE).then_some(value));
+    supplied
+        .next()
+        .is_some_and(|value| token_matches(token, value))
+        && supplied.next().is_none()
+}
+
+fn token_matches(token: &str, supplied: &str) -> bool {
+    bool::from(token.as_bytes().ct_eq(supplied.as_bytes()))
+}
+
+fn unauthorized() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "a valid bearer token or browser session is required",
+    )
+}
+
+fn origin_forbidden() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "origin_forbidden",
+        "request Origin is not allowed",
+    )
+}
+
+pub(crate) fn end_session() -> Result<Response, ApiError> {
+    session_response(&format!("{SESSION_COOKIE}={COOKIE_OPTIONS}; Max-Age=0"))
+}
+
+fn session_response(cookie: &str) -> Result<Response, ApiError> {
+    let value = header::HeaderValue::from_str(cookie).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "could not set browser session",
+        )
+    })?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(header::SET_COOKIE, value);
+    Ok(response)
 }
 
 fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -170,14 +257,38 @@ fn origin_authority(origin: &str) -> Option<Authority> {
 }
 
 pub(crate) async fn guard(State(access): State<Access>, request: Request, next: Next) -> Response {
-    let websocket = request.uri().path() == "/api/events";
-    let mut response = match access.check(request.headers(), websocket) {
-        Ok(()) => next.run(request).await,
+    let mut response = match access.check(request.headers(), request.method(), request.uri().path())
+    {
+        Ok(browser_session) => {
+            let mut response = next.run(request).await;
+            if browser_session {
+                response
+                    .headers_mut()
+                    .insert("x-lumo-session", header::HeaderValue::from_static("active"));
+            }
+            response
+        }
         Err(error) => error.into_response(),
     };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub(crate) async fn assets_guard(
+    State(access): State<Access>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(error) = access.check_host(request.headers()) {
+        return error.into_response();
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
     );
     response
 }
